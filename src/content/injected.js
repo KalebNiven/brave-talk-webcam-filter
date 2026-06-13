@@ -161,8 +161,10 @@ const BEAUTY_FRAG = `
         float spatialWeight = exp(-(spatialDist * spatialDist) / 4.5);
         
         float sampleLuma = luma(sampleColor);
-        float colorDist = abs(sampleLuma - centerLuma);
-        float colorWeight = exp(-(colorDist * colorDist) / (2.0 * sigmaColor * sigmaColor));
+        float lumaDist = abs(sampleLuma - centerLuma);
+        // Chroma-aware rejection: blocks differently-hued neighbors (hair/background) to stop edge bleed
+        float chromaDist = abs((sampleColor.r - sampleColor.b) - (center.r - center.b)) + abs((sampleColor.g - sampleColor.b) - (center.g - center.b));
+        float colorWeight = exp(-(lumaDist * lumaDist) / (2.0 * sigmaColor * sigmaColor)) * exp(-(chromaDist * chromaDist) / 0.012);
         
         float weight = spatialWeight * colorWeight * skinMaskValue;
         
@@ -243,8 +245,8 @@ const BEAUTY_FRAG = `
     float skin = clamp(max(smoothstep(0.2, 0.5, (pixelSkin + avgSkin) * 0.5), neutralSkin * 0.58), 0.0, 1.0);
     
     // Bilateral filter: single call with stride-based sampling
-    float stride = 3.0 + u_strength * 5.0;  // 3-8 pixel stride
-    float sigmaColor = 0.12 + u_strength * 0.06; // 0.12-0.18 color tolerance
+    float stride = 3.0 + u_strength * 18.0;  // 3-21 pixel stride
+    float sigmaColor = 0.12 + u_strength * 0.36; // 0.12-0.48 color tolerance (blends broad redness)
     
     vec3 bilateral = bilateralFilter(u_texture, v_texCoord, px, stride, sigmaColor, skin);
     float cheekBoost = smoothstep(0.12, 0.72, cheek);
@@ -253,14 +255,14 @@ const BEAUTY_FRAG = `
     vec3 glamBilateral = mix(bilateral, localAvg, 0.65 + cheekBoost * 0.15);
     
     // Frequency separation: separate base color (low freq) from texture (high freq)
-    vec3 baseColor = mix(bilateral, strongBilateral, 0.5 + cheekBoost * 0.2);
+    vec3 baseColor = mix(strongBilateral, glamBilateral, 0.5 + cheekBoost * 0.2);
     vec3 highFreq = original - bilateral;
     
     // Detect blemishes: relative redness + absolute redness + texture roughness
     float redBias = max((original.r - ((original.g + original.b) * 0.5)) - (baseColor.r - ((baseColor.g + baseColor.b) * 0.5)) * 0.92, 0.0);
     float redness = smoothstep(0.003, 0.035, redBias);
-    float absRed = original.r - (original.g + original.b) * 0.5;
-    float absRedSignal = smoothstep(mix(0.02, 0.005, u_strength), mix(0.06, 0.025, u_strength), absRed);
+    float absRed = baseColor.r - (baseColor.g + baseColor.b) * 0.5; // smoothed base -> stable broad-redness detection (reduces flicker)
+    float absRedSignal = smoothstep(mix(0.015, 0.004, u_strength), mix(0.05, 0.02, u_strength), absRed);
     float textureDelta = (abs(original.r - bilateral.r) + abs(original.g - bilateral.g) + abs(original.b - bilateral.b)) / 3.0;
     float roughness = smoothstep(0.01, 0.05, textureDelta) * skin;
     float localContrast = smoothstep(0.008, 0.04, textureDelta + abs(luma(original) - luma(baseColor)) * 0.65);
@@ -270,43 +272,47 @@ const BEAUTY_FRAG = `
     float acneSeed = max(redness * (0.9 + cheekBoost * 0.1), max(absRedSignal * 0.88, max(roughness * 0.8, max(localContrast * 0.72, textureBlemish * 0.82))));
     float acneFocus = clamp(acneSeed * skin * edgeReject * (0.82 + cheekBoost * 0.18), 0.0, 1.0);
     
-    float baseSmoothAmount = skin * edgeReject * (0.15 + u_strength * 0.25) * (0.4 + cheekBoost * 0.6);
-    float spotAmount = acneFocus * (0.55 + u_strength * 0.35);
+    float baseSmoothAmount = skin * edgeReject * min(0.92, 0.55 + u_strength * 0.90) * (0.4 + cheekBoost * 0.6); // cap < 1.0 keeps some original skin (anti-plastic)
+    float spotAmount = acneFocus * (0.75 + u_strength * 0.25);
     vec3 acneBase = mix(strongBilateral, glamBilateral, min(1.0, 0.4 + acneFocus * 0.35));
     vec3 smoothedBase = mix(mix(original, baseColor, baseSmoothAmount), acneBase, spotAmount);
     
     float detailMask = smoothstep(0.015, 0.09, textureDelta) * (0.3 + edgeReject * 0.4);
-    float detailPreserve = clamp((0.06 + detailMask * 0.3) * (1.0 - acneFocus * (0.65 + u_strength * 0.25)), 0.0, 1.0);
+    float detailSuppress = clamp(1.0 - acneFocus * (0.65 + u_strength * 0.50), 0.2, 1.0); // floor keeps a hint of texture (anti-plastic)
+    float detailPreserve = clamp((0.015 + detailMask * 0.08) * detailSuppress, 0.0, 1.0);
     vec3 preservedDetail = highFreq * detailPreserve * 0.3;
     
     vec3 result = smoothedBase + preservedDetail;
     
-    float toneCorrectAmount = acneFocus * (0.30 + u_strength * 0.35);
+    float toneCorrectAmount = acneFocus * min(1.0, 0.80 + u_strength * 0.20);
+    // Rosacea: neutralize excess red toward a desaturated skin tone, strongest on cheeks
+    float neutralR = (baseColor.g + baseColor.b) * 0.5;
+    float redFloor = mix(baseColor.r * 0.85, baseColor.r * 0.62, cheekBoost);
+    float redPull = min(1.0, (0.25 + u_strength * 0.45) * (0.5 + cheekBoost * 0.7));
+    float correctedR = min(result.r, mix(baseColor.r, max(neutralR, redFloor), redPull));
     vec3 toneCorrected = vec3(
-      mix(result.r, min(result.r, baseColor.r * 0.98), toneCorrectAmount),
+      mix(result.r, correctedR, toneCorrectAmount),
       mix(result.g, mix(result.g, baseColor.g, 0.28), toneCorrectAmount * 0.65),
       mix(result.b, mix(result.b, baseColor.b, 0.22), toneCorrectAmount * 0.65)
     );
     result = mix(result, toneCorrected, toneCorrectAmount);
     
-    float finishAmount = skin * edgeReject * (0.05 + u_strength * 0.08) * (0.4 + acneFocus * 0.5);
+    float finishAmount = skin * edgeReject * (0.26 + u_strength * 0.40) * (0.4 + acneFocus * 0.5);
     vec3 finishBase = mix(strongBilateral, glamBilateral, 0.35 + cheekBoost * 0.25);
     result = mix(result, finishBase, finishAmount);
     
-    // Debug mode: show roughness (red) and skin mask (green)
-    // Red = rough/acne areas getting stronger smoothing
-    // Green = skin areas
-    if (u_debugMode > 0.5) {
-      vec3 debug = vec3(acneFocus, skin * edgeReject, detailPreserve);
-      gl_FragColor = vec4(mix(original * 0.3, debug, 0.85), 1.0);
-      return;
-    }
-    
-    // Split view debug
+    // Split view debug (mode 2): left = original, right = result. Checked first so it is reachable.
     if (u_debugMode > 1.5) {
       float divider = smoothstep(0.498, 0.5, v_texCoord.x) - smoothstep(0.5, 0.502, v_texCoord.x);
       vec3 splitView = v_texCoord.x < 0.5 ? original : result;
       gl_FragColor = vec4(mix(splitView, vec3(0.0, 1.0, 1.0), divider), 1.0);
+      return;
+    }
+
+    // Debug mode (mode 1): show acne focus (red) and skin mask (green)
+    if (u_debugMode > 0.5) {
+      vec3 debug = vec3(acneFocus, skin * edgeReject, detailPreserve);
+      gl_FragColor = vec4(mix(original * 0.3, debug, 0.85), 1.0);
       return;
     }
 
