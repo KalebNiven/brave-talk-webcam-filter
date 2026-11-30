@@ -251,6 +251,25 @@ let lastSegmentTime = 0;
 let lastMask = null;
 let lastFaceTime = 0;
 let lastFaceLandmarks = null;
+let smoothedLandmarks = null;   // EMA-smoothed landmarks → stable mask (less flicker)
+let lastSeenLandmarks = null;   // last non-null detection (grace period source)
+let lastSeenAt = -1e9;
+
+// Exponential smoothing over MediaPipe landmarks: raw detections jitter a few
+// pixels per update, and the mask painted from them wobbles → visible pulsing
+// of the filter strength at mask edges. Snap on (re)acquisition, blend after.
+function smoothLandmarks(next) {
+  if (!next) return null;
+  if (!smoothedLandmarks || smoothedLandmarks.length !== next.length) {
+    smoothedLandmarks = next.map(p => ({ x: p.x, y: p.y }));
+    return smoothedLandmarks;
+  }
+  for (let i = 0; i < next.length; i++) {
+    smoothedLandmarks[i].x += (next[i].x - smoothedLandmarks[i].x) * 0.4;
+    smoothedLandmarks[i].y += (next[i].y - smoothedLandmarks[i].y) * 0.4;
+  }
+  return smoothedLandmarks;
+}
 
 function renderFrame() {
   if (!state.pluginEnabled || !originalStream || video.readyState < 2) {
@@ -310,14 +329,23 @@ function renderFrame() {
       lastFaceTime = now;
       try {
         const result = faceLandmarker.detectForVideo(video, now);
-        lastFaceLandmarks = result && result.faceLandmarks && result.faceLandmarks.length
+        const raw = result && result.faceLandmarks && result.faceLandmarks.length
           ? result.faceLandmarks[0]
           : null;
-        updateCheekMask(w, h, lastFaceLandmarks);
+        if (raw) {
+          lastSeenLandmarks = raw;
+          lastSeenAt = now;
+          if (!lastFaceLandmarks) smoothedLandmarks = null; // snap on (re)acquisition
+        }
+        // Grace period: keep the last mask briefly when detection drops, so a
+        // single missed frame doesn't toggle the whole effect off (flicker).
+        lastFaceLandmarks = raw || ((now - lastSeenAt) < 350 ? lastSeenLandmarks : null);
+        updateCheekMask(w, h, smoothLandmarks(lastFaceLandmarks));
       } catch (_) {}
     }
   } else if (!state.beauty.enabled && lastFaceLandmarks) {
     lastFaceLandmarks = null;
+    smoothedLandmarks = null;
     updateCheekMask(w, h, null);
   }
 

@@ -143,10 +143,15 @@ function skinColorScore(r, g, b) {
 // Per-pixel red-shift of real skin (like rosacea but localized + slight
 // darkening). Keeps pixels inside skin chroma so the filter's skin gate
 // accepts them — opaque overlay blobs would read as scabs and be gated out.
-function paintAcneSpots(imageData, maskData, geo, rng, count) {
+// skinData: the face-oval skin mask — spots must sit on REAL facial skin
+// (skinColorScore alone also accepts skin-toned hair/background, which are
+// invalid test cases and can't be meaningfully filled).
+function paintAcneSpots(imageData, maskData, geo, rng, count, skinData) {
   const { data } = imageData;
   const md = maskData.data;
+  const sd = skinData.data;
   const w = geo.w, h = geo.h;
+  const BORDER = 16; // ring sampling clips at frame edges — keep spots away
   const regions = [
     ...geo.cheeks.map(e => ({ e, w: 0.62 })),           // cheeks get most spots
     { e: geo.foreheadRegion, w: 0.20 },
@@ -164,9 +169,12 @@ function paintAcneSpots(imageData, maskData, geo, rng, count) {
     if (pointInEllipse(p.x, p.y, { cx: geo.rightEye.x, cy: geo.rightEye.y, rx: geo.faceWidth * 0.09, ry: geo.faceHeight * 0.06 })) continue;
     if (pointInEllipse(p.x, p.y, { cx: geo.mouth.x, cy: geo.mouth.y, rx: geo.faceWidth * 0.12, ry: geo.faceHeight * 0.07 })) continue;
     if (pointInEllipse(p.x, p.y, { cx: geo.nose.x, cy: geo.nose.y, rx: geo.faceWidth * 0.08, ry: geo.faceHeight * 0.12 })) continue;
-    // keep spots on REAL skin — reject hat/hair/background (invalid test cases)
+    // keep spots inside the frame
+    if (p.x < BORDER || p.x > w - BORDER || p.y < BORDER || p.y > h - BORDER) continue;
+    // keep spots on REAL facial skin — reject hat/hair/background (invalid test cases)
     const ci = (Math.round(p.y) * w + Math.round(p.x)) * 4;
     if (skinColorScore(data[ci], data[ci + 1], data[ci + 2]) < 0.35) continue;
+    if (sd[ci] < 128) continue;
 
     const radius = 3 + rng() * 5;                     // 3–8 px (small → keeps avgSkin credit)
     const intensity = 0.9 + rng() * 0.5;              // per-spot severity (0.9–1.4)
@@ -335,7 +343,8 @@ async function generateFixture(imageUrl, baseId, maxDim = 900) {
 
   // skin mask
   const skinCanvas = makeCanvas(w, h);
-  paintSkinMask(skinCanvas.getContext('2d'), landmarks, geo, w, h);
+  const skinCtx = skinCanvas.getContext('2d');
+  paintSkinMask(skinCtx, landmarks, geo, w, h);
 
   const variants = {};
   for (const [name, def] of Object.entries(VARIANTS)) {
@@ -356,7 +365,7 @@ async function generateFixture(imageUrl, baseId, maxDim = 900) {
       if (def.acne) {
         const amd = amCtx.getImageData(0, 0, w, h);
         const count = 15 + Math.floor(rng() * 20); // 15–34 spots
-        spots = paintAcneSpots(id, amd, geo, rng, count);
+        spots = paintAcneSpots(id, amd, geo, rng, count, skinCtx.getImageData(0, 0, w, h));
         amCtx.putImageData(amd, 0, 0);
       }
       if (def.rosacea) {

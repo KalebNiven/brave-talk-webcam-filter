@@ -195,7 +195,7 @@ export const BEAUTY_FRAG = `
   // chroma rejection treats a red spot as an edge and blends it with itself),
   // this deliberately reaches PAST the spot to the clean skin around it, so a
   // blemish can be filled with real surrounding skin color.
-  // Returns the reference color; refWeight = total weight (0..16) → confidence.
+  // Returns the reference color; refWeight = total weight (0..24) → confidence.
   // ringRed = UNWEIGHTED mean redExcess of the ring — how red the surroundings
   // really are (high on diffuse rosacea, low around an isolated spot).
   vec3 skinReference(sampler2D tex, vec2 uv, vec2 px, vec3 center, out float refWeight, out float ringRed) {
@@ -207,8 +207,8 @@ export const BEAUTY_FRAG = `
     float centerLuma = luma(center);
     for (int r = 0; r < 2; r++) {
       float ring = r == 0 ? 7.0 : 14.0;          // fixed pixel radii (webcam-scale spots)
-      for (int i = 0; i < 8; i++) {
-        float ang = float(i) * 0.785398;          // 2π/8
+      for (int i = 0; i < 12; i++) {
+        float ang = float(i) * 0.5235988;         // 2π/12 — denser ring → smoother, stabler reference
         vec2 offset = vec2(cos(ang), sin(ang)) * px * ring;
         vec3 s = texture2D(tex, uv + offset).rgb;
         ringRedSum += redExcess(s);
@@ -223,14 +223,20 @@ export const BEAUTY_FRAG = `
         refWeight += avail;                                // availability only → stable refValid
       }
     }
-    ringRed = ringRedSum / 16.0;
+    ringRed = ringRedSum / 24.0;
     return colorSum > 0.0 ? sum / colorSum : center;
   }
 
   void main() {
     vec2 px = 1.0 / u_resolution;
     vec3 original = texture2D(u_texture, v_texCoord).rgb;
-    float cheek = texture2D(u_cheekMask, v_texCoord).r;
+    vec2 maskCh = texture2D(u_cheekMask, v_texCoord).rg;
+    float cheek = maskCh.r;
+    // Treatment region: cheeks (R) + forehead/chin zones (G). Confines the
+    // discrete-spot fill to lesion-prone facial skin — the nose is cut out and
+    // hair/clothing are never inside, so they can't be filled with ring-sampled
+    // neighbor color (blocky patches).
+    float treat = max(maskCh.r, maskCh.g);
     
     // Compute skin mask with local average for stability
     float pixelSkin = skinMask(original);
@@ -252,16 +258,16 @@ export const BEAUTY_FRAG = `
     float sigmaColor = 0.12 + u_strength * 0.36; // 0.12-0.48 color tolerance (blends broad redness)
     
     vec3 bilateral = bilateralFilter(u_texture, v_texCoord, px, stride, sigmaColor, skin);
-    float cheekBoost = smoothstep(0.12, 0.72, cheek);
+    float cheekBoost = smoothstep(0.08, 0.55, cheek); // saturates early: soft mask rim keeps anti-flicker smoothness without shrinking coverage
     // Discrete-spot reference: sample clean skin AROUND the pixel and measure redness
     // RELATIVE to it. Computed early because spotSig (high on isolated spots, ~0 on
     // diffuse redness) gates the redSkin boost below — spots are handled by spotFill.
     float refWeight;
     float ringRed;
     vec3 skinRef = skinReference(u_texture, v_texCoord, px, original, refWeight, ringRed);
-    float refValid = smoothstep(2.0, 5.0, refWeight);          // enough CLEAN skin neighbors?
+    float refValid = smoothstep(3.0, 7.0, refWeight);          // enough CLEAN skin neighbors? (24-sample scale)
     float spotRed = redExcess(original) - redExcess(skinRef);  // redness vs surrounding skin
-    float spotSig = smoothstep(0.008, 0.04, spotRed);          // sensitive: cover core AND rim
+    float spotSig = smoothstep(0.012, 0.05, spotRed);          // softer onset than raw threshold → less frame-to-frame pulsing
     // Redness-tolerant skin for the diffuse-redness path. Severe rosacea pushes Cr
     // past the skinMask ceiling so the skin gate collapses to ~0 on exactly the pixels
     // that need de-reddening. skinMaskRed keeps them; anchoring to cheekBoost confines
@@ -270,7 +276,7 @@ export const BEAUTY_FRAG = `
     // the ring's mean redness to the pixel's. A spot's 7-14px ring is clean (ratio ~0.5)
     // while rosacea's ring is still red (ratio ~0.93). The ratio is skin-tone invariant,
     // so it works on dark skin where an absolute-redness test would misfire.
-    float diffuseGate = smoothstep(0.70, 0.85, ringRed / (max(redExcess(original), 0.0) + 0.03));
+    float diffuseGate = smoothstep(0.60, 0.90, ringRed / (max(redExcess(original), 0.0) + 0.03)); // wide transition → stable under noise
     float redSkin = max(skin, skinMaskRed(localAvg) * cheekBoost * diffuseGate);
     // Derive stronger smooth versions cheaply from bilateral + localAvg (no extra texture lookups)
     vec3 strongBilateral = mix(bilateral, localAvg, 0.4 + cheekBoost * 0.15);
@@ -345,7 +351,13 @@ export const BEAUTY_FRAG = `
     // If the surroundings are skin, a redder pixel still counts as skin even when
     // its own Cr exceeds the skinMask ceiling (dark/saturated spot cores).
     float spotSkin = max(skin, refValid);
-    float spotFocus = clamp(spotSig * spotSkin * spotEdge * refValid * 1.3, 0.0, 1.0);
+    // Luma agreement: a real lesion sits NEAR its surroundings' luminance (slightly
+    // darker). Hair, clothing and mask-edge pixels differ far more — without this
+    // gate the fill paints skin-colored blocks into them (the "pixelated" look).
+    float spotDL = luma(original) - luma(skinRef);
+    float spotLumaGate = exp(-(spotDL * spotDL) / 0.025);
+    float treatGate = smoothstep(0.05, 0.30, treat);
+    float spotFocus = clamp(spotSig * spotSkin * spotEdge * refValid * spotLumaGate * treatGate * 1.5, 0.0, 1.0);
     float fillAmt = spotFocus * (0.55 + 0.40 * u_strength); // cap ~0.95: keep a little processed original → avoids pure-skinRef overshoot at max strength
     // Fill toward real neighbor skin; keep a hint of original texture (anti-plastic).
     result = mix(result, skinRef + highFreq * 0.15 * (1.0 - spotSig), fillAmt);
@@ -357,7 +369,7 @@ export const BEAUTY_FRAG = `
       return;
     }
 
-    // Split view debug (mode 2): left = original, right = result. Checked first so it is reachable.
+    // Split view debug (mode 2): left = original, right = result.
     if (u_debugMode > 1.5) {
       float divider = smoothstep(0.498, 0.5, v_texCoord.x) - smoothstep(0.5, 0.502, v_texCoord.x);
       vec3 splitView = v_texCoord.x < 0.5 ? original : result;

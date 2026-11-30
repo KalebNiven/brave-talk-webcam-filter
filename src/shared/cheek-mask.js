@@ -1,9 +1,21 @@
 /**
- * Shared cheek-mask painting.
+ * Shared cheek/treatment-mask painting.
  *
  * Used by the extension (src/content/injected.js) to build the u_cheekMask
  * texture every time MediaPipe landmarks update, AND by the test fixture
  * generator to produce the identical mask offline from cached landmarks.
+ *
+ * The mask texture carries two channels the shader reads:
+ *   R = cheeks (cheekBoost — smoothing/correction strength)
+ *   G = treatment zones: cheeks + forehead + chin (gates the discrete-spot
+ *       fill so hair, clothing and the cut-out nose can never be filled)
+ * Eyes, brows, mouth and nose are cut out of both.
+ *
+ * Softness is painted in COLOR (opaque gradients composited with 'lighten'),
+ * NOT in alpha: WebGL uploads un-premultiply canvas alpha, so an alpha
+ * gradient would read back as a hard binary edge in the shader. Cuts paint
+ * translucent black (source-over), which scales the painted color down
+ * softly and leaves transparent areas at 0.
  */
 
 export function averagePoint(points) {
@@ -26,14 +38,20 @@ export function pointDistance(a, b, w, h) {
   return Math.sqrt(dx * dx + dy * dy);
 }
 
-export function drawSoftEllipse(ctx, cx, cy, rx, ry, alpha) {
+// Radial profile shared by all mask ellipses: full plateau → 0.85 → 0 falloff.
+// The plateau extends to 78% of the radius so treatment strength stays ~full
+// where lesions are painted; only the outer band ramps down (anti-flicker).
+const ELLIPSE_STOPS = [[0.0, 1.0], [0.78, 0.85], [1.0, 0.0]];
+
+function paintSoftEllipse(ctx, cx, cy, rx, ry, rgb) {
   ctx.save();
+  ctx.globalCompositeOperation = 'lighten'; // overlapping ellipses take the max per channel
   ctx.translate(cx, cy);
   ctx.scale(Math.max(rx, 1), Math.max(ry, 1));
   const gradient = ctx.createRadialGradient(0, 0, 0.12, 0, 0, 1.0);
-  gradient.addColorStop(0.0, `rgba(255,255,255,${alpha})`);
-  gradient.addColorStop(0.68, `rgba(255,255,255,${alpha * 0.82})`);
-  gradient.addColorStop(1.0, 'rgba(255,255,255,0.0)');
+  for (const [stop, k] of ELLIPSE_STOPS) {
+    gradient.addColorStop(stop, `rgb(${Math.round(rgb[0] * k)},${Math.round(rgb[1] * k)},${Math.round(rgb[2] * k)})`);
+  }
   ctx.fillStyle = gradient;
   ctx.beginPath();
   ctx.arc(0, 0, 1, 0, Math.PI * 2);
@@ -41,12 +59,15 @@ export function drawSoftEllipse(ctx, cx, cy, rx, ry, alpha) {
   ctx.restore();
 }
 
-export function cutEllipse(ctx, cx, cy, rx, ry) {
+function cutSoftEllipse(ctx, cx, cy, rx, ry) {
   ctx.save();
-  ctx.globalCompositeOperation = 'destination-out';
   ctx.translate(cx, cy);
   ctx.scale(Math.max(rx, 1), Math.max(ry, 1));
-  ctx.fillStyle = 'rgba(0,0,0,1)';
+  const gradient = ctx.createRadialGradient(0, 0, 0, 0, 0, 1.0);
+  gradient.addColorStop(0.0, 'rgba(0,0,0,1)');
+  gradient.addColorStop(0.8, 'rgba(0,0,0,1)');
+  gradient.addColorStop(1.0, 'rgba(0,0,0,0)');
+  ctx.fillStyle = gradient;
   ctx.beginPath();
   ctx.arc(0, 0, 1, 0, Math.PI * 2);
   ctx.fill();
@@ -54,8 +75,12 @@ export function cutEllipse(ctx, cx, cy, rx, ry) {
 }
 
 /**
- * Paint the cheek mask into a 2D context sized w×h.
+ * Paint the cheek/treatment mask into a 2D context sized w×h.
  * landmarks: MediaPipe FaceLandmarker normalized points (or null → empty mask).
+ *
+ * R channel: cheeks. G channel: cheeks + forehead + chin treatment zones
+ * (same geometry as the fixture generator's lesion regions). Eyes, brows,
+ * mouth and nose are cut from both.
  */
 export function paintCheekMask(ctx, w, h, landmarks) {
   ctx.clearRect(0, 0, w, h);
@@ -101,10 +126,26 @@ export function paintCheekMask(ctx, w, h, landmarks) {
   const noseRadiusX = Math.max(faceWidth * 0.065, 14);
   const noseRadiusY = Math.max(faceHeight * 0.12, 20);
 
-  drawSoftEllipse(ctx, leftCenterX, cheekCenterY, leftRadiusX, cheekRadiusY, 1.0);
-  drawSoftEllipse(ctx, rightCenterX, cheekCenterY, rightRadiusX, cheekRadiusY, 1.0);
-  cutEllipse(ctx, leftEye.x * w, leftEye.y * h, eyeRadiusX, eyeRadiusY);
-  cutEllipse(ctx, rightEye.x * w, rightEye.y * h, eyeRadiusX, eyeRadiusY);
-  cutEllipse(ctx, mouthCenter.x * w, mouthCenter.y * h, mouthRadiusX, mouthRadiusY);
-  cutEllipse(ctx, nose.x * w, cheekCenterY, noseRadiusX, noseRadiusY);
+  drawSoftCheeksAndZones(ctx, w, h, {
+    leftCenterX, rightCenterX, cheekCenterY, leftRadiusX, rightRadiusX, cheekRadiusY,
+    forehead, chin, eyeLineY, mouthLineY, faceWidth, faceHeight,
+  });
+  cutSoftEllipse(ctx, leftEye.x * w, leftEye.y * h, eyeRadiusX, eyeRadiusY);
+  cutSoftEllipse(ctx, rightEye.x * w, rightEye.y * h, eyeRadiusX, eyeRadiusY);
+  const browLeft = averagePoint([70, 63, 105, 66, 107].map(i => pickPoint(landmarks, i, { x: 0.36, y: 0.33 })));
+  const browRight = averagePoint([336, 296, 334, 293, 300].map(i => pickPoint(landmarks, i, { x: 0.64, y: 0.33 })));
+  cutSoftEllipse(ctx, browLeft.x * w, browLeft.y * h, faceWidth * 0.075, faceHeight * 0.035);
+  cutSoftEllipse(ctx, browRight.x * w, browRight.y * h, faceWidth * 0.075, faceHeight * 0.035);
+  cutSoftEllipse(ctx, mouthCenter.x * w, mouthCenter.y * h, mouthRadiusX, mouthRadiusY);
+  cutSoftEllipse(ctx, nose.x * w, cheekCenterY, noseRadiusX, noseRadiusY);
+}
+
+// R channel: cheeks. G channel: forehead + chin treatment zones — the exact
+// ellipses the fixture generator paints lesions inside, so every synthetic
+// spot lies inside the treatment region.
+function drawSoftCheeksAndZones(ctx, w, h, g) {
+  paintSoftEllipse(ctx, g.leftCenterX, g.cheekCenterY, g.leftRadiusX, g.cheekRadiusY, [255, 255, 255]);
+  paintSoftEllipse(ctx, g.rightCenterX, g.cheekCenterY, g.rightRadiusX, g.cheekRadiusY, [255, 255, 255]);
+  paintSoftEllipse(ctx, g.forehead.x * w, g.eyeLineY - g.faceHeight * 0.22, g.faceWidth * 0.30, g.faceHeight * 0.13, [0, 255, 0]);
+  paintSoftEllipse(ctx, g.chin.x * w, g.mouthLineY + g.faceHeight * 0.10, g.faceWidth * 0.16, g.faceHeight * 0.08, [0, 255, 0]);
 }
