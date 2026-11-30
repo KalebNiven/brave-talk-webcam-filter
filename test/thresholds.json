@@ -1,0 +1,15 @@
+{
+  "_comment": "Quality gates calibrated to the 2026-09-18 baseline (32 cases, SwiftShader). These are REGRESSION floors — set at/below measured baseline so CI stays green and catches regressions. acneRemoval ~0.59 via the skinReference spot-fill path (discrete spots filled with clean ring-sampled skin). rosaceaRemoval ~0.44 mean via the diffuse-redness path: skinMaskRed (redness-tolerant skin gate) + diffuseGate (ring-redness ratio separates diffuse rosacea from isolated spots) + tolerant edgeGate (relaxes luma-edge rejection inside broad red regions) + adaptive redFloor (de-reddens harder on severe redness). Dark-skin severe rosacea remains the weakest case (~0.14-0.22).",
+  "acneRemoval":        { "min": 0.50 },
+  "rosaceaRemoval":     { "min": 0.35 },
+  "residualRedExcess":  { "max": 35.0 },
+  "cleanSkinFidelity":  { "max": 8.0 },
+  "textureRetention":   { "min": 0.50, "max": 1.40 },
+  "nonSkinProtection":  { "max": 4.0 },
+  "edgeBleed":          { "max": 6.0 },
+  "psnr":               { "min": 26.0 },
+  "ssim":               { "min": 0.95 },
+  "flickerStd":         { "max": 4.0 },
+  "perfMs":             { "max": 1000.0 },
+  "perfRatio":          { "max": 80.0 }
+}

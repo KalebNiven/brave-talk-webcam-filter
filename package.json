@@ -7,7 +7,12 @@
     "dev": "webpack --mode production --watch",
     "build:dev": "webpack --mode production",
     "benchmark:serve": "python3 -m http.server 4173",
-    "benchmark:download-samples": "node scripts/download-acne-samples.js"
+    "benchmark:download-samples": "node scripts/download-acne-samples.js",
+    "fixtures:download": "node scripts/download-samples.js test/fixtures/sources-clean.json test/fixtures/base",
+    "fixtures:build": "node scripts/build-fixtures.mjs",
+    "test:run": "node test/run.mjs",
+    "test:gate": "node test/gate.mjs",
+    "ci": "npm run build && npm run fixtures:download && npm run fixtures:build && npm run test:run && npm run test:gate"
   },
   "devDependencies": {
     "copy-webpack-plugin": "^12.0.2",

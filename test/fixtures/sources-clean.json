@@ -1,0 +1,66 @@
+[
+  {
+    "id": "clean-face-portrait-1",
+    "title": "Face portrait (50242061457)",
+    "sourcePage": "https://commons.wikimedia.org/wiki/File:Face_portrait_(50242061457).jpg",
+    "downloadUrl": "https://commons.wikimedia.org/wiki/Special:FilePath/Face%20portrait%20(50242061457).jpg",
+    "localFile": "clean-face-portrait-1.jpg",
+    "license": "Wikimedia Commons"
+  },
+  {
+    "id": "clean-face-portrait-2",
+    "title": "Face portrait (50241827841)",
+    "sourcePage": "https://commons.wikimedia.org/wiki/File:Face_portrait_(50241827841).jpg",
+    "downloadUrl": "https://commons.wikimedia.org/wiki/Special:FilePath/Face%20portrait%20(50241827841).jpg",
+    "localFile": "clean-face-portrait-2.jpg",
+    "license": "Wikimedia Commons"
+  },
+  {
+    "id": "clean-girl-closeup",
+    "title": "Girl close-up face portrait (49749906893)",
+    "sourcePage": "https://commons.wikimedia.org/wiki/File:Girl_close-up_face_portrait_(49749906893).jpg",
+    "downloadUrl": "https://commons.wikimedia.org/wiki/Special:FilePath/Girl%20close-up%20face%20portrait%20(49749906893).jpg",
+    "localFile": "clean-girl-closeup.jpg",
+    "license": "Wikimedia Commons"
+  },
+  {
+    "id": "clean-blonde-looking-up",
+    "title": "Closeup of a young blonde girl face looking up",
+    "sourcePage": "https://commons.wikimedia.org/wiki/File:Closeup_of_a_young_blonde_girl_face_looking_up.jpg",
+    "downloadUrl": "https://commons.wikimedia.org/wiki/Special:FilePath/Closeup%20of%20a%20young%20blonde%20girl%20face%20looking%20up.jpg",
+    "localFile": "clean-blonde-looking-up.jpg",
+    "license": "Wikimedia Commons"
+  },
+  {
+    "id": "clean-blonde-profile",
+    "title": "Profile Photographic Portrait of Blonde Young Woman",
+    "sourcePage": "https://commons.wikimedia.org/wiki/File:Profile_Photographic_Portrait_of_Blonde_Young_Woman.jpg",
+    "downloadUrl": "https://commons.wikimedia.org/wiki/Special:FilePath/Profile%20Photographic%20Portrait%20of%20Blonde%20Young%20Woman.jpg",
+    "localFile": "clean-blonde-profile.jpg",
+    "license": "Wikimedia Commons"
+  },
+  {
+    "id": "clean-winter-man",
+    "title": "A Winter man",
+    "sourcePage": "https://commons.wikimedia.org/wiki/File:A_Winter_man.jpg",
+    "downloadUrl": "https://commons.wikimedia.org/wiki/Special:FilePath/A%20Winter%20man.jpg",
+    "localFile": "clean-winter-man.jpg",
+    "license": "Wikimedia Commons"
+  },
+  {
+    "id": "clean-elderly-gambian",
+    "title": "Elderly Gambian woman face portrait",
+    "sourcePage": "https://commons.wikimedia.org/wiki/File:Elderly_Gambian_woman_face_portrait.jpg",
+    "downloadUrl": "https://commons.wikimedia.org/wiki/Special:FilePath/Elderly%20Gambian%20woman%20face%20portrait.jpg",
+    "localFile": "clean-elderly-gambian.jpg",
+    "license": "Wikimedia Commons"
+  },
+  {
+    "id": "clean-maasai-woman",
+    "title": "Maasai woman with stretched ears",
+    "sourcePage": "https://commons.wikimedia.org/wiki/File:Maasai_woman_with_stretched_ears.jpg",
+    "downloadUrl": "https://commons.wikimedia.org/wiki/Special:FilePath/Maasai%20woman%20with%20stretched%20ears.jpg",
+    "localFile": "clean-maasai-woman.jpg",
+    "license": "Wikimedia Commons"
+  }
+]

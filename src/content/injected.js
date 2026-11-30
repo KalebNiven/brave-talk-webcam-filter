@@ -13,6 +13,9 @@
  */
 
 import { ImageSegmenter, FilesetResolver, FaceLandmarker } from '@mediapipe/tasks-vision';
+import { VERT_SRC, ENHANCER_FRAG, PASSTHROUGH_FRAG } from '../shared/beauty-shader.js';
+import { createProgram, createBeautyPipeline } from '../shared/gl-beauty.js';
+import { paintCheekMask } from '../shared/cheek-mask.js';
 
 // ── State ──
 let state = {
@@ -62,298 +65,10 @@ const bgCtx    = bgCanvas.getContext('2d');
 let bgImageEl  = null;
 let lastBgUrl  = '';
 
-// ── GLSL Shaders ──
-
-const VERT_SRC = `
-  attribute vec2 a_position;
-  attribute vec2 a_texCoord;
-  varying vec2 v_texCoord;
-  void main() {
-    gl_Position = vec4(a_position, 0.0, 1.0);
-    // Flip Y so canvas draws right-side up
-    v_texCoord = vec2(a_texCoord.x, 1.0 - a_texCoord.y);
-  }
-`;
-
-const ENHANCER_FRAG = `
-  precision mediump float;
-  uniform sampler2D u_texture;
-  uniform vec2 u_resolution;
-  uniform float u_sharpness;
-  uniform float u_brightness;
-  uniform float u_contrast;
-  uniform float u_vibrance;
-  varying vec2 v_texCoord;
-
-  vec3 unsharpMask(sampler2D tex, vec2 uv, vec2 res, float strength) {
-    vec2 px = 1.0 / res;
-    vec3 center = texture2D(tex, uv).rgb;
-    vec3 blurred =
-      texture2D(tex, uv + vec2(-px.x,  0.0 )).rgb * 0.25 +
-      texture2D(tex, uv + vec2( px.x,  0.0 )).rgb * 0.25 +
-      texture2D(tex, uv + vec2( 0.0,  -px.y)).rgb * 0.25 +
-      texture2D(tex, uv + vec2( 0.0,   px.y)).rgb * 0.25;
-    return center + (center - blurred) * strength;
-  }
-
-  vec3 adjustVibrance(vec3 c, float v) {
-    float avg = (c.r + c.g + c.b) / 3.0;
-    float mx  = max(c.r, max(c.g, c.b));
-    float sat = (mx - avg) / (mx + 0.001);
-    return mix(vec3(avg), c, 1.0 + (1.0 - sat) * v);
-  }
-
-  void main() {
-    vec3 color = unsharpMask(u_texture, v_texCoord, u_resolution, u_sharpness * 3.0);
-    color = clamp(color + u_brightness * 0.15, 0.0, 1.0);
-    color = clamp((color - 0.5) * (1.0 + u_contrast * 0.3) + 0.5, 0.0, 1.0);
-    color = adjustVibrance(color, u_vibrance * 0.6);
-    gl_FragColor = vec4(clamp(color, 0.0, 1.0), 1.0);
-  }
-`;
-
-const BEAUTY_FRAG = `
-  precision mediump float;
-  uniform sampler2D u_texture;
-  uniform sampler2D u_cheekMask;
-  uniform vec2 u_resolution;
-  uniform float u_strength;
-  uniform float u_debugMode;
-  varying vec2 v_texCoord;
-
-  float luma(vec3 c) {
-    return dot(c, vec3(0.299, 0.587, 0.114));
-  }
-
-  // Skin detection using YCbCr color space
-  float skinMask(vec3 c) {
-    float y  = 0.299 * c.r + 0.587 * c.g + 0.114 * c.b;
-    float cb = 0.5 + (-0.168736 * c.r - 0.331264 * c.g + 0.5 * c.b);
-    float cr = 0.5 + ( 0.5 * c.r - 0.418688 * c.g - 0.081312 * c.b);
-    float cbMask = smoothstep(0.35, 0.40, cb) * (1.0 - smoothstep(0.55, 0.62, cb));
-    float crMask = smoothstep(0.45, 0.50, cr) * (1.0 - smoothstep(0.70, 0.78, cr));
-    float bright = smoothstep(0.10, 0.25, y);
-    float spread = max(max(c.r, c.g), c.b) - min(min(c.r, c.g), c.b);
-    float saturation = smoothstep(0.05, 0.12, spread);
-    float warmth = smoothstep(0.02, 0.08, c.r - c.b);
-    float baseSkin = cbMask * crMask * bright * saturation * warmth;
-    float neutralCb = smoothstep(0.46, 0.485, cb) * (1.0 - smoothstep(0.515, 0.57, cb));
-    float neutralCr = smoothstep(0.46, 0.485, cr) * (1.0 - smoothstep(0.515, 0.57, cr));
-    float neutralFallback = neutralCb * neutralCr * smoothstep(0.13, 0.38, y) * (1.0 - smoothstep(0.61, 0.84, y)) * (1.0 - smoothstep(0.055, 0.18, spread));
-    return clamp(max(baseSkin, neutralFallback * 0.36), 0.0, 1.0);
-  }
-
-  // Bilateral filter - edge-preserving smoothing
-  // Spatial weight * Color similarity weight
-  vec3 bilateralFilter(sampler2D tex, vec2 uv, vec2 px, float stride, float sigmaColor, float skinMaskValue) {
-    vec3 center = texture2D(tex, uv).rgb;
-    vec3 sum = vec3(0.0);
-    float weightSum = 0.0;
-    
-    float centerLuma = luma(center);
-    
-    for (int x = -2; x <= 2; x++) {
-      for (int y = -2; y <= 2; y++) {
-        vec2 offset = vec2(float(x), float(y)) * px * stride;
-        vec3 sampleColor = texture2D(tex, uv + offset).rgb;
-        
-        float spatialDist = length(vec2(float(x), float(y)));
-        float spatialWeight = exp(-(spatialDist * spatialDist) / 4.5);
-        
-        float sampleLuma = luma(sampleColor);
-        float lumaDist = abs(sampleLuma - centerLuma);
-        // Chroma-aware rejection: blocks differently-hued neighbors (hair/background) to stop edge bleed
-        float chromaDist = abs((sampleColor.r - sampleColor.b) - (center.r - center.b)) + abs((sampleColor.g - sampleColor.b) - (center.g - center.b));
-        float colorWeight = exp(-(lumaDist * lumaDist) / (2.0 * sigmaColor * sigmaColor)) * exp(-(chromaDist * chromaDist) / 0.012);
-        
-        float weight = spatialWeight * colorWeight * skinMaskValue;
-        
-        sum += sampleColor * weight;
-        weightSum += weight;
-      }
-    }
-    
-    return weightSum > 0.0 ? sum / weightSum : center;
-  }
-
-  // Calculate local texture roughness (variance from smooth average)
-  // Only measures roughness WITHIN skin areas, excludes edges
-  float textureRoughness(sampler2D tex, vec2 uv, vec2 px, float skinMaskValue) {
-    // Skip roughness calculation if not on skin
-    if (skinMaskValue < 0.2) return 0.0;
-    
-    vec3 center = texture2D(tex, uv).rgb;
-    
-    // Small blur for local average (only consider skin pixels)
-    vec3 avg = vec3(0.0);
-    float skinSum = 0.0;
-    for (int x = -1; x <= 1; x++) {
-      for (int y = -1; y <= 1; y++) {
-        vec2 offset = vec2(float(x), float(y)) * px;
-        vec3 sampleColor = texture2D(tex, uv + offset).rgb;
-        float sampleSkin = skinMask(sampleColor);
-        avg += sampleColor * sampleSkin;
-        skinSum += sampleSkin;
-      }
-    }
-    // Only proceed if we have enough skin neighbors
-    if (skinSum < 5.0) return 0.0;
-    avg /= skinSum;
-    float avgLuma = luma(avg);
-    
-    // Measure local variance (roughness) - only from skin pixels
-    float variance = 0.0;
-    float skinWeightSum = 0.0;
-    for (int x = -1; x <= 1; x++) {
-      for (int y = -1; y <= 1; y++) {
-        vec2 offset = vec2(float(x), float(y)) * px;
-        vec3 sampleColor = texture2D(tex, uv + offset).rgb;
-        float sampleSkin = skinMask(sampleColor);
-        if (sampleSkin > 0.1) {
-          float diff = luma(sampleColor) - avgLuma;
-          variance += diff * diff * sampleSkin;
-          skinWeightSum += sampleSkin;
-        }
-      }
-    }
-    if (skinWeightSum < 1.0) return 0.0;
-    variance /= skinWeightSum;
-    
-    // Normalize and threshold - higher variance = rougher texture (acne)
-    // Lower threshold since we're now only measuring on skin
-    return smoothstep(0.0005, 0.004, variance);
-  }
-
-  void main() {
-    vec2 px = 1.0 / u_resolution;
-    vec3 original = texture2D(u_texture, v_texCoord).rgb;
-    float cheek = texture2D(u_cheekMask, v_texCoord).r;
-    
-    // Compute skin mask with local average for stability
-    float pixelSkin = skinMask(original);
-    vec3 localAvg = vec3(0.0);
-    for (int x = -2; x <= 2; x++) {
-      for (int y = -2; y <= 2; y++) {
-        localAvg += texture2D(u_texture, v_texCoord + vec2(float(x), float(y)) * px).rgb;
-      }
-    }
-    localAvg /= 25.0;
-    float avgSkin = skinMask(localAvg);
-    float avgSpread = max(max(localAvg.r, localAvg.g), localAvg.b) - min(min(localAvg.r, localAvg.g), localAvg.b);
-    float pixelSpread = max(max(original.r, original.g), original.b) - min(min(original.r, original.g), original.b);
-    float neutralSkin = smoothstep(0.14, 0.36, luma(localAvg)) * (1.0 - smoothstep(0.62, 0.84, luma(localAvg))) * (1.0 - smoothstep(0.05, 0.17, pixelSpread + avgSpread * 0.6)) * (1.0 - smoothstep(0.04, 0.14, abs(luma(original) - luma(localAvg))));
-    float skin = clamp(max(smoothstep(0.2, 0.5, (pixelSkin + avgSkin) * 0.5), neutralSkin * 0.58), 0.0, 1.0);
-    
-    // Bilateral filter: single call with stride-based sampling
-    float stride = 3.0 + u_strength * 18.0;  // 3-21 pixel stride
-    float sigmaColor = 0.12 + u_strength * 0.36; // 0.12-0.48 color tolerance (blends broad redness)
-    
-    vec3 bilateral = bilateralFilter(u_texture, v_texCoord, px, stride, sigmaColor, skin);
-    float cheekBoost = smoothstep(0.12, 0.72, cheek);
-    // Derive stronger smooth versions cheaply from bilateral + localAvg (no extra texture lookups)
-    vec3 strongBilateral = mix(bilateral, localAvg, 0.4 + cheekBoost * 0.15);
-    vec3 glamBilateral = mix(bilateral, localAvg, 0.65 + cheekBoost * 0.15);
-    
-    // Frequency separation: separate base color (low freq) from texture (high freq)
-    vec3 baseColor = mix(strongBilateral, glamBilateral, 0.5 + cheekBoost * 0.2);
-    vec3 highFreq = original - bilateral;
-    
-    // Detect blemishes: relative redness + absolute redness + texture roughness
-    float redBias = max((original.r - ((original.g + original.b) * 0.5)) - (baseColor.r - ((baseColor.g + baseColor.b) * 0.5)) * 0.92, 0.0);
-    float redness = smoothstep(0.003, 0.035, redBias);
-    float absRed = baseColor.r - (baseColor.g + baseColor.b) * 0.5; // smoothed base -> stable broad-redness detection (reduces flicker)
-    float absRedSignal = smoothstep(mix(0.015, 0.004, u_strength), mix(0.05, 0.02, u_strength), absRed);
-    float textureDelta = (abs(original.r - bilateral.r) + abs(original.g - bilateral.g) + abs(original.b - bilateral.b)) / 3.0;
-    float roughness = smoothstep(0.01, 0.05, textureDelta) * skin;
-    float localContrast = smoothstep(0.008, 0.04, textureDelta + abs(luma(original) - luma(baseColor)) * 0.65);
-    float edge = abs(luma(texture2D(u_texture, v_texCoord + vec2(px.x, 0.0)).rgb) - luma(texture2D(u_texture, v_texCoord - vec2(px.x, 0.0)).rgb)) + abs(luma(texture2D(u_texture, v_texCoord + vec2(0.0, px.y)).rgb) - luma(texture2D(u_texture, v_texCoord - vec2(0.0, px.y)).rgb));
-    float edgeReject = 1.0 - smoothstep(0.035, 0.12, edge);
-    float textureBlemish = roughness * smoothstep(0.08, 0.25, skin) * edgeReject;
-    float acneSeed = max(redness * (0.9 + cheekBoost * 0.1), max(absRedSignal * 0.88, max(roughness * 0.8, max(localContrast * 0.72, textureBlemish * 0.82))));
-    float acneFocus = clamp(acneSeed * skin * edgeReject * (0.82 + cheekBoost * 0.18), 0.0, 1.0);
-    
-    float baseSmoothAmount = skin * edgeReject * min(0.92, 0.55 + u_strength * 0.90) * (0.4 + cheekBoost * 0.6); // cap < 1.0 keeps some original skin (anti-plastic)
-    float spotAmount = acneFocus * (0.75 + u_strength * 0.25);
-    vec3 acneBase = mix(strongBilateral, glamBilateral, min(1.0, 0.4 + acneFocus * 0.35));
-    vec3 smoothedBase = mix(mix(original, baseColor, baseSmoothAmount), acneBase, spotAmount);
-    
-    float detailMask = smoothstep(0.015, 0.09, textureDelta) * (0.3 + edgeReject * 0.4);
-    float detailSuppress = clamp(1.0 - acneFocus * (0.65 + u_strength * 0.50), 0.2, 1.0); // floor keeps a hint of texture (anti-plastic)
-    float detailPreserve = clamp((0.015 + detailMask * 0.08) * detailSuppress, 0.0, 1.0);
-    vec3 preservedDetail = highFreq * detailPreserve * 0.3;
-    
-    vec3 result = smoothedBase + preservedDetail;
-    
-    float toneCorrectAmount = acneFocus * min(1.0, 0.80 + u_strength * 0.20);
-    // Rosacea: neutralize excess red toward a desaturated skin tone, strongest on cheeks
-    float neutralR = (baseColor.g + baseColor.b) * 0.5;
-    float redFloor = mix(baseColor.r * 0.85, baseColor.r * 0.62, cheekBoost);
-    float redPull = min(1.0, (0.25 + u_strength * 0.45) * (0.5 + cheekBoost * 0.7));
-    float correctedR = min(result.r, mix(baseColor.r, max(neutralR, redFloor), redPull));
-    vec3 toneCorrected = vec3(
-      mix(result.r, correctedR, toneCorrectAmount),
-      mix(result.g, mix(result.g, baseColor.g, 0.28), toneCorrectAmount * 0.65),
-      mix(result.b, mix(result.b, baseColor.b, 0.22), toneCorrectAmount * 0.65)
-    );
-    result = mix(result, toneCorrected, toneCorrectAmount);
-    
-    float finishAmount = skin * edgeReject * (0.26 + u_strength * 0.40) * (0.4 + acneFocus * 0.5);
-    vec3 finishBase = mix(strongBilateral, glamBilateral, 0.35 + cheekBoost * 0.25);
-    result = mix(result, finishBase, finishAmount);
-    
-    // Split view debug (mode 2): left = original, right = result. Checked first so it is reachable.
-    if (u_debugMode > 1.5) {
-      float divider = smoothstep(0.498, 0.5, v_texCoord.x) - smoothstep(0.5, 0.502, v_texCoord.x);
-      vec3 splitView = v_texCoord.x < 0.5 ? original : result;
-      gl_FragColor = vec4(mix(splitView, vec3(0.0, 1.0, 1.0), divider), 1.0);
-      return;
-    }
-
-    // Debug mode (mode 1): show acne focus (red) and skin mask (green)
-    if (u_debugMode > 0.5) {
-      vec3 debug = vec3(acneFocus, skin * edgeReject, detailPreserve);
-      gl_FragColor = vec4(mix(original * 0.3, debug, 0.85), 1.0);
-      return;
-    }
-
-    gl_FragColor = vec4(result, 1.0);
-  }
-`;
-
-const PASSTHROUGH_FRAG = `
-  precision mediump float;
-  uniform sampler2D u_texture;
-  varying vec2 v_texCoord;
-  void main() {
-    gl_FragColor = texture2D(u_texture, v_texCoord);
-  }
-`;
-
 // ── WebGL init ──
-let progEnhancer, progBeauty, progPassthrough;
-let quadBuffer, texInput, texCheekMask;
+let progEnhancer, progPassthrough;
+let beautyPipeline = null;
 let glInitialized = false;
-
-function compileShader(type, src) {
-  const s = gl.createShader(type);
-  gl.shaderSource(s, src);
-  gl.compileShader(s);
-  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
-    console.error('[AIWebcam] Shader compile error:', gl.getShaderInfoLog(s));
-  }
-  return s;
-}
-
-function createProgram(vSrc, fSrc) {
-  const p = gl.createProgram();
-  gl.attachShader(p, compileShader(gl.VERTEX_SHADER, vSrc));
-  gl.attachShader(p, compileShader(gl.FRAGMENT_SHADER, fSrc));
-  gl.linkProgram(p);
-  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) {
-    console.error('[AIWebcam] Program link error:', gl.getProgramInfoLog(p));
-  }
-  return p;
-}
 
 function initGL(w, h) {
   if (!gl) return;
@@ -363,59 +78,11 @@ function initGL(w, h) {
   readbackCanvas.height = h;
   gl.viewport(0, 0, w, h);
 
-  progEnhancer    = createProgram(VERT_SRC, ENHANCER_FRAG);
-  progBeauty      = createProgram(VERT_SRC, BEAUTY_FRAG);
-  progPassthrough = createProgram(VERT_SRC, PASSTHROUGH_FRAG);
-
-  // CCW quad covering clip-space [-1,1]x[-1,1], UV [0,1]x[0,1]
-  const verts = new Float32Array([
-    -1, -1,  0, 0,
-     1, -1,  1, 0,
-    -1,  1,  0, 1,
-     1,  1,  1, 1,
-  ]);
-  quadBuffer = gl.createBuffer();
-  gl.bindBuffer(gl.ARRAY_BUFFER, quadBuffer);
-  gl.bufferData(gl.ARRAY_BUFFER, verts, gl.STATIC_DRAW);
-
-  texInput = gl.createTexture();
-  gl.bindTexture(gl.TEXTURE_2D, texInput);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-
-  texCheekMask = gl.createTexture();
-  gl.bindTexture(gl.TEXTURE_2D, texCheekMask);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  beautyPipeline  = createBeautyPipeline(gl);
+  progEnhancer    = createProgram(gl, VERT_SRC, ENHANCER_FRAG);
+  progPassthrough = createProgram(gl, VERT_SRC, PASSTHROUGH_FRAG);
 
   glInitialized = true;
-}
-
-function bindQuad(prog) {
-  gl.useProgram(prog);
-  gl.bindBuffer(gl.ARRAY_BUFFER, quadBuffer);
-  const posLoc = gl.getAttribLocation(prog, 'a_position');
-  const texLoc = gl.getAttribLocation(prog, 'a_texCoord');
-  gl.enableVertexAttribArray(posLoc);
-  gl.vertexAttribPointer(posLoc, 2, gl.FLOAT, false, 16, 0);
-  gl.enableVertexAttribArray(texLoc);
-  gl.vertexAttribPointer(texLoc, 2, gl.FLOAT, false, 16, 8);
-}
-
-function uploadTexture(source) {
-  gl.activeTexture(gl.TEXTURE0);
-  gl.bindTexture(gl.TEXTURE_2D, texInput);
-  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
-}
-
-function uploadCheekMask(source) {
-  gl.activeTexture(gl.TEXTURE1);
-  gl.bindTexture(gl.TEXTURE_2D, texCheekMask);
-  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
 }
 
 // After a GL draw, copy glCanvas → readbackCanvas so next pass can re-upload
@@ -424,7 +91,7 @@ function readbackToIntermediate() {
 }
 
 function runEnhancerPass(w, h) {
-  bindQuad(progEnhancer);
+  beautyPipeline.bindQuad(progEnhancer);
   const n = state.enhancer.level / 100;
   gl.uniform1i(gl.getUniformLocation(progEnhancer, 'u_texture'), 0);
   gl.uniform2f(gl.getUniformLocation(progEnhancer, 'u_resolution'), w, h);
@@ -436,17 +103,11 @@ function runEnhancerPass(w, h) {
 }
 
 function runBeautyPass(w, h) {
-  bindQuad(progBeauty);
-  gl.uniform1i(gl.getUniformLocation(progBeauty, 'u_texture'), 0);
-  gl.uniform1i(gl.getUniformLocation(progBeauty, 'u_cheekMask'), 1);
-  gl.uniform2f(gl.getUniformLocation(progBeauty, 'u_resolution'), w, h);
-  gl.uniform1f(gl.getUniformLocation(progBeauty, 'u_strength'), state.beauty.level / 100);
-  gl.uniform1f(gl.getUniformLocation(progBeauty, 'u_debugMode'), window.__AIWebcamBeautyDebugMode || 0);
-  gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  beautyPipeline.render(w, h, state.beauty.level / 100, window.__AIWebcamBeautyDebugMode || 0);
 }
 
 function runPassthrough() {
-  bindQuad(progPassthrough);
+  beautyPipeline.bindQuad(progPassthrough);
   gl.uniform1i(gl.getUniformLocation(progPassthrough, 'u_texture'), 0);
   gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 }
@@ -507,105 +168,10 @@ async function initFaceLandmarker() {
   }
 }
 
-function averagePoint(points) {
-  const sum = points.reduce((acc, point) => {
-    acc.x += point.x;
-    acc.y += point.y;
-    return acc;
-  }, { x: 0, y: 0 });
-  return { x: sum.x / points.length, y: sum.y / points.length };
-}
-
-function pickPoint(landmarks, index, fallback) {
-  const point = landmarks[index];
-  return point ? { x: point.x, y: point.y } : fallback;
-}
-
-function pointDistance(a, b, w, h) {
-  const dx = (a.x - b.x) * w;
-  const dy = (a.y - b.y) * h;
-  return Math.sqrt(dx * dx + dy * dy);
-}
-
-function drawSoftEllipse(ctx, cx, cy, rx, ry, alpha) {
-  ctx.save();
-  ctx.translate(cx, cy);
-  ctx.scale(Math.max(rx, 1), Math.max(ry, 1));
-  const gradient = ctx.createRadialGradient(0, 0, 0.12, 0, 0, 1.0);
-  gradient.addColorStop(0.0, `rgba(255,255,255,${alpha})`);
-  gradient.addColorStop(0.68, `rgba(255,255,255,${alpha * 0.82})`);
-  gradient.addColorStop(1.0, 'rgba(255,255,255,0.0)');
-  ctx.fillStyle = gradient;
-  ctx.beginPath();
-  ctx.arc(0, 0, 1, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.restore();
-}
-
-function cutEllipse(ctx, cx, cy, rx, ry) {
-  ctx.save();
-  ctx.globalCompositeOperation = 'destination-out';
-  ctx.translate(cx, cy);
-  ctx.scale(Math.max(rx, 1), Math.max(ry, 1));
-  ctx.fillStyle = 'rgba(0,0,0,1)';
-  ctx.beginPath();
-  ctx.arc(0, 0, 1, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.restore();
-}
-
 function updateCheekMask(w, h, landmarks) {
   cheekMaskCanvas.width = w;
   cheekMaskCanvas.height = h;
-  cheekMaskCtx.clearRect(0, 0, w, h);
-
-  if (!landmarks || !landmarks.length) return;
-
-  const forehead = pickPoint(landmarks, 10, { x: 0.5, y: 0.2 });
-  const chin = pickPoint(landmarks, 152, { x: 0.5, y: 0.8 });
-  const nose = pickPoint(landmarks, 4, { x: 0.5, y: 0.5 });
-  const jawLeft = pickPoint(landmarks, 234, { x: 0.22, y: 0.55 });
-  const jawRight = pickPoint(landmarks, 454, { x: 0.78, y: 0.55 });
-  const leftEye = averagePoint([
-    pickPoint(landmarks, 33, { x: 0.36, y: 0.4 }),
-    pickPoint(landmarks, 133, { x: 0.42, y: 0.4 }),
-    pickPoint(landmarks, 159, { x: 0.39, y: 0.38 }),
-    pickPoint(landmarks, 145, { x: 0.39, y: 0.42 }),
-  ]);
-  const rightEye = averagePoint([
-    pickPoint(landmarks, 263, { x: 0.64, y: 0.4 }),
-    pickPoint(landmarks, 362, { x: 0.58, y: 0.4 }),
-    pickPoint(landmarks, 386, { x: 0.61, y: 0.38 }),
-    pickPoint(landmarks, 374, { x: 0.61, y: 0.42 }),
-  ]);
-  const mouthLeft = pickPoint(landmarks, 61, { x: 0.42, y: 0.66 });
-  const mouthRight = pickPoint(landmarks, 291, { x: 0.58, y: 0.66 });
-  const mouthCenter = averagePoint([mouthLeft, mouthRight]);
-  const faceWidth = pointDistance(jawLeft, jawRight, w, h);
-  const faceHeight = pointDistance(forehead, chin, w, h);
-  const eyeLineY = ((leftEye.y + rightEye.y) * 0.5) * h;
-  const mouthLineY = mouthCenter.y * h;
-  const cheekCenterY = eyeLineY * 0.4 + mouthLineY * 0.6 + faceHeight * 0.02;
-  const leftCenterX = (jawLeft.x * 0.52 + nose.x * 0.48) * w;
-  const rightCenterX = (jawRight.x * 0.52 + nose.x * 0.48) * w;
-  const sideWidthLeft = Math.abs(nose.x - jawLeft.x) * w;
-  const sideWidthRight = Math.abs(jawRight.x - nose.x) * w;
-  const cheekRadiusY = Math.max((mouthLineY - eyeLineY) * 0.58, faceHeight * 0.14);
-  const leftRadiusX = Math.max(sideWidthLeft * 0.72, faceWidth * 0.14);
-  const rightRadiusX = Math.max(sideWidthRight * 0.72, faceWidth * 0.14);
-  const eyeRadiusX = Math.max(pointDistance(pickPoint(landmarks, 33, leftEye), pickPoint(landmarks, 133, leftEye), w, h) * 1.05, faceWidth * 0.045);
-  const eyeRadiusY = Math.max(faceHeight * 0.04, eyeRadiusX * 0.58);
-  const mouthRadiusX = Math.max(pointDistance(mouthLeft, mouthRight, w, h) * 0.95, faceWidth * 0.11);
-  const mouthRadiusY = Math.max(faceHeight * 0.07, mouthRadiusX * 0.42);
-  const noseRadiusX = Math.max(faceWidth * 0.065, 14);
-  const noseRadiusY = Math.max(faceHeight * 0.12, 20);
-
-  drawSoftEllipse(cheekMaskCtx, leftCenterX, cheekCenterY, leftRadiusX, cheekRadiusY, 1.0);
-  drawSoftEllipse(cheekMaskCtx, rightCenterX, cheekCenterY, rightRadiusX, cheekRadiusY, 1.0);
-  cutEllipse(cheekMaskCtx, leftEye.x * w, leftEye.y * h, eyeRadiusX, eyeRadiusY);
-  cutEllipse(cheekMaskCtx, rightEye.x * w, rightEye.y * h, eyeRadiusX, eyeRadiusY);
-  cutEllipse(cheekMaskCtx, mouthCenter.x * w, mouthCenter.y * h, mouthRadiusX, mouthRadiusY);
-  cutEllipse(cheekMaskCtx, nose.x * w, cheekCenterY, noseRadiusX, noseRadiusY);
+  paintCheekMask(cheekMaskCtx, w, h, landmarks);
 }
 
 // ── Background compositing ──
@@ -758,20 +324,20 @@ function renderFrame() {
   // 3. WebGL effects
   if (gl && glInitialized) {
     gl.viewport(0, 0, w, h);
-    uploadTexture(readbackCtx.canvas); // upload from 2D canvas
+    beautyPipeline.uploadInput(readbackCtx.canvas); // upload from 2D canvas
     const beautyDebugActive = state.beauty.enabled && (window.__AIWebcamBeautyDebugMode || 0) > 0;
 
     if (state.beauty.enabled) {
-      uploadCheekMask(cheekMaskCanvas);
+      beautyPipeline.uploadCheekMask(cheekMaskCanvas);
       runBeautyPass(w, h);
       readbackToIntermediate();
-      uploadTexture(readbackCanvas);
+      beautyPipeline.uploadInput(readbackCanvas);
     }
 
     if (state.enhancer.enabled && !beautyDebugActive) {
       runEnhancerPass(w, h);
       readbackToIntermediate();
-      uploadTexture(readbackCanvas);
+      beautyPipeline.uploadInput(readbackCanvas);
     }
 
     if (!state.enhancer.enabled && !state.beauty.enabled) {
